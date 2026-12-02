@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "linux-defense"
+version = "0.1.0"
+description = "Alert-only Linux host and network monitoring starter"
+requires-python = ">=3.10"
+dependencies = [
+    "psutil>=5.9",
+    "scapy>=2.5",
+]
+
+[project.scripts]
+linux-defense = "linux_defense.daemon:main"
+
+[tool.setuptools.packages.find]
+include = ["linux_defense*"]
