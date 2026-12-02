@@ -5,12 +5,13 @@ import threading
 from pathlib import Path
 from typing import Callable
 
-from .auth_monitor import watch_auth_log
 from .dashboard import serve_dashboard
 from .events import close_event_store, configure_event_store, emit
 from .fim_monitor import monitor_files
 from .network_monitor import monitor_packets
 from .process_monitor import monitor_process_sockets, monitor_process_spawns
+from .quarantine import prepare_quarantine_dir
+from .scanner import monitor_scanned_files
 
 
 def _run_monitor(name: str, monitor: Callable[..., None], *args: object) -> None:
@@ -26,21 +27,71 @@ def _default_database_path() -> Path:
     return base / "linux-defense" / "events.sqlite3"
 
 
+def _validate_scan_paths(
+    parser: argparse.ArgumentParser,
+    roots: list[Path],
+    quarantine_dir: Path | None,
+) -> tuple[list[Path], Path | None]:
+    resolved_roots: list[Path] = []
+    virtual_roots = (Path("/proc"), Path("/sys"), Path("/dev"), Path("/run"))
+    for root in roots:
+        if root.is_symlink() or not root.exists():
+            parser.error(f"--scan path must exist and must not be a symlink: {root}")
+        resolved = root.resolve()
+        if resolved == Path("/") or any(
+            resolved == virtual or virtual in resolved.parents for virtual in virtual_roots
+        ):
+            parser.error(f"Refusing to scan a virtual filesystem or the filesystem root: {root}")
+        resolved_roots.append(resolved)
+
+    resolved_quarantine: Path | None = None
+    if quarantine_dir is not None:
+        if quarantine_dir.is_symlink():
+            parser.error("--quarantine-dir must not be a symbolic link.")
+        resolved_quarantine = quarantine_dir.resolve()
+        if resolved_quarantine == Path("/"):
+            parser.error("--quarantine-dir cannot be the filesystem root.")
+        for root in resolved_roots:
+            if (
+                resolved_quarantine == root
+                or resolved_quarantine in root.parents
+                or root in resolved_quarantine.parents
+            ):
+                parser.error("--quarantine-dir must not overlap a --scan path.")
+        if any(
+            resolved_quarantine == virtual
+            or virtual in resolved_quarantine.parents
+            for virtual in virtual_roots
+        ):
+            parser.error("--quarantine-dir must not be within a virtual filesystem.")
+        try:
+            prepare_quarantine_dir(resolved_quarantine)
+        except (OSError, ValueError) as error:
+            parser.error(f"Invalid --quarantine-dir: {error}")
+
+    return resolved_roots, resolved_quarantine
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Alert-only Linux defense monitor.")
-    parser.add_argument("--auth-log", type=Path, default=Path("/var/log/auth.log"))
-    parser.add_argument(
-        "--auth-source",
-        choices=("auto", "file", "journal"),
-        default="auto",
-        help="Authentication source; auto uses the log file when present, otherwise journalctl.",
-    )
+    parser = argparse.ArgumentParser(description="Linux host and network defense monitor.")
     parser.add_argument(
         "--watch",
         type=Path,
         action="append",
         default=None,
         help="File or directory to monitor; may be supplied more than once.",
+    )
+    parser.add_argument(
+        "--scan",
+        type=Path,
+        action="append",
+        default=[],
+        help="File or directory to scan with ClamAV/EICAR checks and monitor for changes.",
+    )
+    parser.add_argument(
+        "--quarantine-dir",
+        type=Path,
+        help="Opt in to moving detected files into this restricted directory.",
     )
     parser.add_argument("--interface", help="Optional interface for passive Scapy packet monitoring.")
     parser.add_argument(
@@ -56,13 +107,21 @@ def main() -> None:
 
     if not 1 <= args.dashboard_port <= 65535:
         parser.error("--dashboard-port must be between 1 and 65535")
+    if args.quarantine_dir is not None and not args.scan:
+        parser.error("--quarantine-dir requires at least one --scan path.")
+
+    roots = args.watch or [Path("/etc/ssh"), Path("/etc/sudoers.d")]
+    scan_roots, quarantine_dir = _validate_scan_paths(
+        parser,
+        args.scan,
+        args.quarantine_dir,
+    )
 
     configure_event_store(args.database)
     stop = threading.Event()
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, lambda _signum, _frame: stop.set())
 
-    roots = args.watch or [Path("/etc/ssh"), Path("/etc/sudoers.d")]
     spawn_rules: set[tuple[str, str]] = set()
     for rule in args.spawn_rule:
         parent, separator, child = rule.partition(":")
@@ -71,7 +130,6 @@ def main() -> None:
         spawn_rules.add((Path(parent.strip()).name.lower(), Path(child.strip()).name.lower()))
 
     monitors: list[tuple[str, Callable[..., None], tuple[object, ...]]] = [
-        ("auth", watch_auth_log, (args.auth_log, stop, 5, 60, args.auth_source)),
         ("fim", monitor_files, (roots, stop)),
         ("process", monitor_process_sockets, (stop,)),
         ("dashboard", serve_dashboard, (stop, args.dashboard_port)),
@@ -80,6 +138,10 @@ def main() -> None:
         monitors.append(("process_spawns", monitor_process_spawns, (stop, spawn_rules)))
     if args.interface:
         monitors.append(("network", monitor_packets, (args.interface, stop)))
+    if scan_roots:
+        monitors.append(
+            ("scanner", monitor_scanned_files, (scan_roots, stop, quarantine_dir))
+        )
 
     threads = [
         threading.Thread(

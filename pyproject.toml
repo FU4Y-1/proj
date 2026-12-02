@@ -5,15 +5,17 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "linux-defense"
 version = "0.1.0"
-description = "Alert-only Linux host and network monitoring starter"
+description = "Linux host and network monitoring and file-scanning starter"
 requires-python = ">=3.10"
 dependencies = [
     "psutil>=5.9",
     "scapy>=2.5",
+    "watchdog>=4.0",
 ]
 
 [project.scripts]
 linux-defense = "linux_defense.daemon:main"
+linux-defense-restore = "linux_defense.quarantine_cli:main"
 
 [tool.setuptools.packages.find]
 include = ["linux_defense*"]
