@@ -16,10 +16,6 @@ from .events import emit, recommend
 from .quarantine import quarantine_file
 
 
-_EICAR_SIGNATURE = (
-    b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-"
-    b"ANTIVIRUS-TEST-FILE!$H+H*"
-)
 _READ_SIZE = 1024 * 1024
 
 
@@ -32,23 +28,16 @@ class ScanResult:
     error: str | None = None
 
 
-def _hash_and_check_eicar(path: Path) -> tuple[str, bool]:
+def _hash_file(path: Path) -> str:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(path, flags)
     hasher = hashlib.sha256()
-    tail = b""
-    found_eicar = False
     with os.fdopen(descriptor, "rb") as file:
         opened_stat = os.fstat(file.fileno())
         if not stat.S_ISREG(opened_stat.st_mode):
             raise OSError(f"Not a regular file: {path}")
-        overlap = len(_EICAR_SIGNATURE) - 1
         while block := file.read(_READ_SIZE):
             hasher.update(block)
-            if not found_eicar:
-                content = tail + block
-                found_eicar = _EICAR_SIGNATURE in content
-                tail = content[-overlap:]
         final_stat = os.fstat(file.fileno())
         if (
             opened_stat.st_dev != final_stat.st_dev
@@ -57,7 +46,7 @@ def _hash_and_check_eicar(path: Path) -> tuple[str, bool]:
             or opened_stat.st_mtime_ns != final_stat.st_mtime_ns
         ):
             raise OSError(f"File changed while it was being read: {path}")
-    return hasher.hexdigest(), found_eicar
+    return hasher.hexdigest()
 
 
 def scan_file(path: Path, clamscan: str | None = None) -> ScanResult:
@@ -69,13 +58,13 @@ def scan_file(path: Path, clamscan: str | None = None) -> ScanResult:
         return ScanResult("skipped", "", "none")
 
     try:
-        digest, found_eicar = _hash_and_check_eicar(path)
+        digest = _hash_file(path)
     except OSError as error:
-        return ScanResult("error", "", "builtin-eicar", error=str(error))
+        return ScanResult("error", "", "none", error=str(error))
     try:
         hashed_stat = path.lstat()
     except OSError as error:
-        return ScanResult("error", digest, "builtin-eicar", error=str(error))
+        return ScanResult("error", digest, "none", error=str(error))
     if (
         not stat.S_ISREG(hashed_stat.st_mode)
         or file_stat.st_dev != hashed_stat.st_dev
@@ -83,19 +72,16 @@ def scan_file(path: Path, clamscan: str | None = None) -> ScanResult:
         or file_stat.st_size != hashed_stat.st_size
         or file_stat.st_mtime_ns != hashed_stat.st_mtime_ns
     ):
-        return ScanResult("error", digest, "builtin-eicar", error="File changed while scanning.")
-
-    if found_eicar:
-        return ScanResult(
-            "detected",
-            digest,
-            "builtin-eicar",
-            detection="EICAR-Test-File",
-        )
+        return ScanResult("error", digest, "none", error="File changed while scanning.")
 
     scanner = clamscan if clamscan is not None else shutil.which("clamscan")
     if scanner is None:
-        return ScanResult("unscanned", digest, "eicar-only")
+        return ScanResult(
+            "unscanned",
+            digest,
+            "none",
+            error="ClamAV is unavailable; the file was not scanned.",
+        )
 
     try:
         result = subprocess.run(
@@ -204,6 +190,14 @@ def _scan_and_report(
     key = str(path)
     result = scan_file(path, clamscan)
     if result.status == "error":
+        emit(
+            "file_scan_result",
+            path=key,
+            status=result.status,
+            engine=result.engine,
+            sha256=result.sha256,
+            error=result.error,
+        )
         emit("file_scan_failed", path=key, error=result.error or "Unknown scanner error.")
         return
     if result.status == "skipped":
@@ -215,6 +209,16 @@ def _scan_and_report(
         seen[key] = result.sha256
         if len(seen) > 10_000:
             seen.clear()
+
+    emit(
+        "file_scan_result",
+        path=key,
+        status=result.status,
+        engine=result.engine,
+        sha256=result.sha256,
+        detection=result.detection,
+        error=result.error,
+    )
 
     if result.status == "unscanned":
         return
@@ -301,12 +305,12 @@ def monitor_scanned_files(
 ) -> None:
     normalized_roots = [root.absolute() for root in roots]
     clamscan = shutil.which("clamscan")
-    engine = "clamav" if clamscan else "eicar-only"
+    engine = "clamav" if clamscan else "unavailable"
     if clamscan is None:
         emit(
             "scanner_engine_unavailable",
             engine="clamav",
-            message="Install ClamAV for malware signatures; built-in scanning detects EICAR only.",
+            message="Install ClamAV; no files can be scanned without clamscan.",
         )
 
     seen: dict[str, str] = {}

@@ -39,8 +39,24 @@ def recent_events() -> list[dict[str, object]]:
     with _events_lock:
         store = _event_store
         if store is None:
-            return [record.copy() for record in reversed(_recent_events)]
+            return [
+                record.copy()
+                for record in reversed(_recent_events)
+                if record.get("event") != "file_scan_result"
+            ][:500]
     return store.recent_events()
+
+
+def recent_scan_results() -> list[dict[str, object]]:
+    with _events_lock:
+        store = _event_store
+        if store is None:
+            return [
+                record.copy()
+                for record in reversed(_recent_events)
+                if record.get("event") == "file_scan_result"
+            ][:200]
+    return store.recent_scan_results()
 
 
 def emit(event: str, **details: object) -> None:

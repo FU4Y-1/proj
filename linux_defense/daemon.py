@@ -86,7 +86,7 @@ def main() -> None:
         type=Path,
         action="append",
         default=[],
-        help="File or directory to scan with ClamAV/EICAR checks and monitor for changes.",
+        help="File or directory to scan with ClamAV and monitor for changes.",
     )
     parser.add_argument(
         "--quarantine-dir",

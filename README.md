@@ -56,6 +56,57 @@ most recent 100,000 events. Use `--database /path/to/events.sqlite3` to choose
 a different location. Events include local paths, IP addresses, and process
 metadata, so keep the database on a trusted local filesystem.
 
+### Command quick reference
+
+Run these from the project root, or activate `.venv` and use `linux-defense`.
+Use `--help` to see all options:
+
+```bash
+.venv/bin/linux-defense --help
+```
+
+By default, the daemon watches `/etc/ssh` and `/etc/sudoers.d`. Supplying
+`--watch` replaces those defaults; repeat the option to watch more paths.
+`--scan` is separate and enables file scanning plus change-triggered scans:
+
+```bash
+mkdir -p "$HOME/linux-defense-example/watch" "$HOME/linux-defense-example/scan"
+.venv/bin/linux-defense \
+  --watch "$HOME/linux-defense-example/watch" \
+  --scan "$HOME/linux-defense-example/scan" \
+  --database "$HOME/linux-defense-example/events.sqlite3" \
+  --dashboard-port 8766
+```
+
+Open http://127.0.0.1:8766 to view events. `--database` selects where local
+events are stored; `--dashboard-port` changes the local dashboard port.
+
+An optional process rule matches the exact parent and child process names:
+
+```bash
+PARENT="$(.venv/bin/python -c 'import psutil; print(psutil.Process().name())')"
+.venv/bin/linux-defense \
+  --watch "$HOME/linux-defense-example/watch" \
+  --spawn-rule "${PARENT}:sleep"
+```
+
+While it is running, create a harmless child process in another terminal:
+
+```bash
+.venv/bin/python -c 'import subprocess; subprocess.run(["sleep", "30"], check=True)'
+```
+
+For passive network observation, use `ip -br link` to find an interface, then
+pass that interface with `--interface`. Observe only a network you administer;
+this option reports observations and does not block traffic:
+
+```bash
+.venv/bin/linux-defense --interface eth0
+```
+
+Use the `--quarantine-dir` and `linux-defense-restore` examples in the
+scanning section only with files and directories you own.
+
 The daemon snapshots `/etc/ssh` and `/etc/sudoers.d` for file changes, and
 checks established external TCP connections owned by shell or script
 processes. Repeat `--watch` to choose monitored files/directories:
@@ -103,16 +154,39 @@ clamscan --version
 ```
 
 Keep the ClamAV signature database updated using the package's
-`clamav-freshclam` service. If ClamAV is unavailable, the built-in fallback
-detects the EICAR test string only; other files are reported as **unscanned**,
-not clean. The scanner skips symbolic links and special files. Keep scan roots
-focused and do not point it at `/`, `/proc`, `/sys`, `/dev`, or `/run`.
+`clamav-freshclam` service. On Pop!_OS, check or start it with:
+
+```bash
+sudo systemctl enable --now clamav-freshclam
+systemctl status clamav-freshclam --no-pager
+```
+
+Restart Linux Defense after ClamAV is installed so it discovers `clamscan`.
+If ClamAV is unavailable, files are reported as **unscanned**; Linux Defense
+does not provide a built-in signature fallback. The scanner skips symbolic
+links and special files. Keep scan roots focused and do not point it at `/`,
+`/proc`, `/sys`, `/dev`, or `/run`.
 
 Scanning is opt-in. For example:
 
 ```bash
 linux-defense --scan "$HOME/Downloads"
 ```
+
+The dashboard lists per-file results for the paths supplied with `--scan`,
+including clean, detected, unscanned, and failed results. It also lets you
+select files from the browser for one-off ClamAV scans:
+
+```bash
+.venv/bin/linux-defense --dashboard-port 8767
+```
+
+Open http://127.0.0.1:8767, select up to 10 files (25 MiB each), and choose
+**Scan selected files**. Uploads are held in a private temporary directory
+only while ClamAV scans them; file contents are then discarded. The dashboard
+stores scan metadata and hashes, not the uploaded contents. Browser uploads
+are not quarantined. You can select your own EICAR test file this way; no test
+file is generated or hard-coded by Linux Defense.
 
 To also quarantine detections, specify a restricted directory outside the
 scan roots. The directory must be owned by the daemon user, accessible only to
@@ -137,6 +211,29 @@ linux-defense-restore /path/to/ID.quarantine
 If running the daemon with `sudo`, use a quarantine directory owned by root
 and run the restore command with `sudo` as well. Without `--quarantine-dir`,
 detected files are reported but not moved.
+
+## Risk scores
+
+The displayed rule score is a fixed, hand-assigned triage value selected by
+event type in `linux_defense/rules.py`. It is not calculated from file
+contents, likelihood, impact, or confidence; it is not a probability and
+scores are not combined. Treat these values as prototype prioritization labels,
+not calibrated security measurements:
+
+| Event | Severity | Fixed score |
+| --- | --- | ---: |
+| `shell_or_script_external_connection` | critical | 95 |
+| `malware_detected`, `file_quarantined` | high | 90 |
+| `possible_port_scan` | high | 80 |
+| `arp_mapping_changed`, `file_modified`, `file_removed`, `file_quarantine_failed` | high | 75 |
+| `monitor_stopped_with_error` | high | 70 |
+| `suspicious_process_spawn` | medium | 65 |
+| `file_added` | medium | 60 |
+| `file_scan_failed`, `scanner_engine_unavailable`, `process_monitor_unavailable`, `auth_log_unavailable`, `auth_source_unavailable` | medium | 50 |
+| Unmapped/informational events | info | 0 |
+
+These are current code constants, not an empirically validated scoring model.
+To change the mapping, update `_EVENT_RULES` in `linux_defense/rules.py`.
 
 ## Presentation and live demo
 
@@ -172,7 +269,7 @@ PARENT="$(.venv/bin/python -c 'import psutil; print(psutil.Process().name())')"
   --watch "$DEMO_DIR/watch" \
   --scan "$DEMO_DIR/scan" \
   --database "$DEMO_DIR/events.sqlite3" \
-  --spawn-rule "$PARENT:sleep"
+  --spawn-rule "${PARENT}:sleep"
 ```
 
 Open **http://127.0.0.1:8765**. In terminal 2 (also from the project root),
@@ -187,13 +284,12 @@ printf 'changed at %s\n' "$(date -Is)" >> "$DEMO_DIR/watch/baseline.txt"
 # Add a file and leave it there until file_added appears (up to 30 seconds).
 printf 'manual demo file\n' > "$DEMO_DIR/watch/new.txt"
 
-# Create the harmless EICAR test pattern to trigger malware_detected.
-.venv/bin/python -c 'from pathlib import Path; import sys; Path(sys.argv[1]).write_bytes(b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*")' \
-  "$DEMO_DIR/scan/eicar-test-file.txt"
-
 # Spawn a real, harmless child process; expect suspicious_process_spawn.
 .venv/bin/python -c 'import subprocess; subprocess.run(["sleep", "30"], check=True)'
 ```
+
+For a virus-detection event, select an EICAR test file you already have in the
+dashboard’s **Scan files** form. No file is generated by the demo.
 
 After `file_added` appears, remove the file to demonstrate `file_removed`:
 
@@ -204,8 +300,8 @@ rm "$DEMO_DIR/watch/new.txt"
 The scanner uses filesystem notifications, while the file-integrity monitor
 checks every 30 seconds. Leave the added file in place until its event appears
 before removing it; otherwise a fast add/remove can occur between integrity
-polls. Process-spawn detection polls once per second. Without ClamAV, only the
-EICAR test pattern is detected; other files are marked unscanned.
+polls. Process-spawn detection polls once per second. Without ClamAV, file scan
+results are unscanned rather than clean.
 
 Quarantine is off in this example. To demonstrate it on this test directory,
 create a private quarantine directory before starting the monitor and add its
@@ -217,13 +313,12 @@ mkdir -m 700 "$DEMO_DIR/quarantine"
   --watch "$DEMO_DIR/watch" \
   --scan "$DEMO_DIR/scan" \
   --database "$DEMO_DIR/events.sqlite3" \
-  --spawn-rule "$PARENT:sleep" \
+  --spawn-rule "${PARENT}:sleep" \
   --quarantine-dir "$DEMO_DIR/quarantine"
 ```
 
 Stop the first monitor before running this second command on the same dashboard
-port.
-The EICAR test file is harmless but will be moved out of the scan directory.
+port. Quarantine applies to detections under `--scan` roots, not browser uploads.
 Do not enable quarantine when scanning real personal files unless you intend
 for detected files to be moved. Stop the monitor with Ctrl+C.
 

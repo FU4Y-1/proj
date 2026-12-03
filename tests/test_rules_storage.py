@@ -53,6 +53,40 @@ class RulesAndStorageTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_scan_results_are_separate_from_recent_alert_events(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            store = EventStore(Path(temporary_directory) / "events.sqlite3")
+            try:
+                store.append(
+                    apply_detection_rules(
+                        {
+                            "timestamp": "2026-01-01T00:00:00+00:00",
+                            "event": "file_scan_result",
+                            "path": "/tmp/clean.txt",
+                            "status": "clean",
+                        }
+                    )
+                )
+                store.append(
+                    apply_detection_rules(
+                        {
+                            "timestamp": "2026-01-01T00:00:01+00:00",
+                            "event": "malware_detected",
+                            "path": "/tmp/test.txt",
+                        }
+                    )
+                )
+
+                self.assertEqual(
+                    [event["event"] for event in store.recent_events()],
+                    ["malware_detected"],
+                )
+                scans = store.recent_scan_results()
+                self.assertEqual(len(scans), 1)
+                self.assertEqual(scans[0]["path"], "/tmp/clean.txt")
+            finally:
+                store.close()
+
     def test_event_pipeline_persists_rule_classification_for_dashboard(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             configure_event_store(Path(temporary_directory) / "events.sqlite3")

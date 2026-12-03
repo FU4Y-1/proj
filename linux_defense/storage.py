@@ -77,7 +77,24 @@ class EventStore:
     def recent_events(self) -> list[dict[str, object]]:
         with self._lock:
             rows = self._connection.execute(
-                "SELECT payload FROM events ORDER BY id DESC LIMIT 500"
+                """
+                SELECT payload FROM events
+                WHERE event != 'file_scan_result'
+                ORDER BY id DESC
+                LIMIT 500
+                """
+            ).fetchall()
+        return [json.loads(payload) for (payload,) in rows]
+
+    def recent_scan_results(self) -> list[dict[str, object]]:
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT payload FROM events
+                WHERE event = 'file_scan_result'
+                ORDER BY id DESC
+                LIMIT 200
+                """
             ).fetchall()
         return [json.loads(payload) for (payload,) in rows]
 

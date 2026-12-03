@@ -6,24 +6,17 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from linux_defense.events import recent_events
-from linux_defense.scanner import _EICAR_SIGNATURE, monitor_scanned_files, scan_file
+from linux_defense.events import recent_events, recent_scan_results
+from linux_defense.scanner import (
+    ScanResult,
+    _scan_and_report,
+    monitor_scanned_files,
+    scan_file,
+)
 
 
 class ScannerTests(unittest.TestCase):
-    def test_detects_eicar_test_string_without_clamav(self):
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            path = Path(temporary_directory) / "eicar.txt"
-            path.write_bytes(b"prefix" + _EICAR_SIGNATURE + b"suffix")
-
-            result = scan_file(path, clamscan=None)
-
-        self.assertEqual(result.status, "detected")
-        self.assertEqual(result.engine, "builtin-eicar")
-        self.assertEqual(result.detection, "EICAR-Test-File")
-        self.assertEqual(len(result.sha256), 64)
-
-    def test_reports_inconclusive_when_clamav_is_unavailable(self):
+    def test_reports_unscanned_when_clamav_is_unavailable(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             path = Path(temporary_directory) / "clean.txt"
             path.write_text("ordinary text\n", encoding="utf-8")
@@ -32,7 +25,8 @@ class ScannerTests(unittest.TestCase):
                 result = scan_file(path)
 
         self.assertEqual(result.status, "unscanned")
-        self.assertEqual(result.engine, "eicar-only")
+        self.assertEqual(result.engine, "none")
+        self.assertIn("not scanned", result.error or "")
 
     def test_uses_clamav_detection_result(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -52,6 +46,28 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual(result.detection, "Demo.Signature")
         self.assertEqual(run.call_args.args[0][-1], str(path))
 
+    def test_records_clean_scan_result_for_dashboard(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            path = root / "clean.txt"
+            path.write_text("ordinary text\n", encoding="utf-8")
+
+            with patch(
+                "linux_defense.scanner.scan_file",
+                return_value=ScanResult("clean", "a" * 64, "clamav"),
+            ):
+                _scan_and_report(path, [root], "/usr/bin/clamscan", None, {}, threading.Lock())
+
+            scan = next(
+                result
+                for result in recent_scan_results()
+                if result.get("path") == str(path)
+            )
+
+        self.assertEqual(scan["status"], "clean")
+        self.assertEqual(scan["engine"], "clamav")
+        self.assertEqual(scan["sha256"], "a" * 64)
+
     def test_does_not_follow_symlinked_scan_target(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -64,13 +80,7 @@ class ScannerTests(unittest.TestCase):
 
         self.assertEqual(result.status, "skipped")
 
-    def test_scanner_source_does_not_match_its_test_signature(self):
-        repository = Path(__file__).resolve().parents[1]
-        path = repository / "linux_defense" / "scanner.py"
-        result = scan_file(path)
-        self.assertNotEqual(result.status, "detected")
-
-    def test_realtime_watcher_detects_new_eicar_file(self):
+    def test_realtime_watcher_records_results_for_new_file(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
             stop = threading.Event()
@@ -79,30 +89,36 @@ class ScannerTests(unittest.TestCase):
                 args=([root], stop),
                 daemon=True,
             )
-            monitor.start()
             target = root / "new-test-file.txt"
             deadline = time.monotonic() + 3
-            try:
-                while time.monotonic() < deadline and not any(
-                    event.get("event") == "file_scanner_started"
-                    and str(root) in event.get("roots", [])
-                    for event in recent_events()
-                ):
-                    time.sleep(0.05)
-                target.write_bytes(_EICAR_SIGNATURE)
-                while time.monotonic() < deadline:
-                    if any(
-                        event.get("event") == "malware_detected"
-                        and event.get("path") == str(target)
+            with patch("linux_defense.scanner.shutil.which", return_value=None):
+                monitor.start()
+                try:
+                    while time.monotonic() < deadline and not any(
+                        event.get("event") == "file_scanner_started"
+                        and str(root) in event.get("roots", [])
                         for event in recent_events()
                     ):
-                        break
-                    time.sleep(0.05)
-                else:
-                    self.fail("The realtime watcher did not report the EICAR test file.")
-            finally:
-                stop.set()
-                monitor.join(timeout=5)
+                        time.sleep(0.05)
+                    target.write_text("ordinary uploaded content\n", encoding="utf-8")
+                    while time.monotonic() < deadline:
+                        result = next(
+                            (
+                                scan
+                                for scan in recent_scan_results()
+                                if scan.get("path") == str(target)
+                            ),
+                            None,
+                        )
+                        if result is not None:
+                            break
+                        time.sleep(0.05)
+                    else:
+                        self.fail("The real-time watcher did not report the file scan result.")
+                    self.assertEqual(result["status"], "unscanned")
+                finally:
+                    stop.set()
+                    monitor.join(timeout=5)
 
 
 if __name__ == "__main__":
